@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vehicle Entry Register</title>
+<style>
+:root{--g:#1f7a4d;--gd:#16603b;--bg:#e9ece8;--ink:#17201c;--mute:#5d6a64;--line:#cfd5d1}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.4 "Segoe UI",system-ui,Arial,sans-serif;padding:14px}
+main{max-width:480px;margin:0 auto}
+h1{font-size:20px;margin:2px 0 12px}
+.tabs{display:flex;gap:8px;margin-bottom:12px}
+.tabs button{flex:1;padding:14px;font-size:17px;font-weight:700;border-radius:8px;border:2px solid var(--g);background:#fff;color:var(--ink)}
+.tabs button.on{background:var(--g);color:#fff}
+.card{background:#fff;border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:12px}
+.plate{display:flex;border:3px solid #111;border-radius:8px;overflow:hidden;background:#fff}
+.plate span{background:#1e40af;color:#fff;font-size:11px;font-weight:700;padding:8px 6px;display:flex;align-items:flex-end}
+.plate input{flex:1;min-width:0;border:0;padding:12px 8px;font:700 24px/1.2 Consolas,monospace;letter-spacing:2px;text-align:center;text-transform:uppercase;color:#111;background:#fff}
+.plate input:focus{outline:none;background:#f3fbf6}
+.photo{display:block;margin-top:12px;padding:16px;text-align:center;font-weight:700;border:2px dashed #6b7872;border-radius:8px;cursor:pointer}
+.photo input{display:none}
+#pv{display:none;width:100%;max-height:220px;object-fit:contain;margin-top:10px;border-radius:6px;background:#111}
+#st{margin:6px 0 0;color:var(--mute);font-size:14px;min-height:20px}
+#st.bad{color:#b3261e;font-weight:600}
+.cap{margin:6px 2px 0;font-size:13px;color:var(--mute)}
+.plate.hl{box-shadow:0 0 0 4px #7ddba0}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+.chips button{padding:8px 12px;border-radius:999px;border:1px solid var(--g);background:#fff;font:700 15px Consolas,monospace}
+.big{width:100%;padding:16px;font-size:18px;font-weight:700;border:0;border-radius:8px;background:var(--g);color:#fff;margin-top:12px}
+.big:active{background:var(--gd)}
+.big.alt{background:#fff;color:var(--ink);border:2px solid var(--line)}
+button:focus-visible,input:focus-visible,label:focus-within{outline:3px solid #3b82f6;outline-offset:2px}
+.hd{display:flex;justify-content:space-between;align-items:center;font-weight:700}
+.it{display:flex;align-items:center;gap:8px;padding:10px 0;border-bottom:1px solid var(--line)}
+.it b{font:700 17px Consolas,monospace;flex:1}
+.it small{color:var(--mute);display:block;font:13px "Segoe UI",sans-serif}
+.tag{font-size:12px;font-weight:700;padding:2px 8px;border-radius:999px;background:#dff1e6;color:var(--gd)}
+.tag.o{background:#fde8e6;color:#b3261e}
+.it button{border:0;background:none;font-size:20px;color:#b3261e;padding:6px 10px}
+.empty{color:var(--mute);padding:10px 0}
+</style>
+</head>
+<body>
+<main>
+<h1>Vehicle Entry Register</h1>
+<div class="tabs"><button id="tIn" class="on">Vehicle in</button><button id="tOut">Vehicle out</button></div>
+
+<div class="card">
+  <div class="plate"><span>IND</span><input id="reg" placeholder="MH12AB1234" autocapitalize="characters" autocomplete="off" spellcheck="false" aria-label="Registration number"></div>
+  <p class="cap">Vehicle number: tap the box to type or edit</p>
+  <p id="st">Take a photo, or type the number in the box above.</p>
+  <div class="chips" id="chips"></div>
+  <label class="photo">Take photo of number plate<input id="ph" type="file" accept="image/*" capture="environment"></label>
+  <img id="pv" alt="Photo of number plate">
+  <button class="big" id="save">Save entry</button>
+</div>
+
+<div class="card">
+  <div class="hd"><span>Saved entries: <span id="cnt">0</span></span></div>
+  <div id="list"></div>
+  <button class="big" id="share">Share Excel (WhatsApp or other)</button>
+  <button class="big alt" id="clr">Clear all entries</button>
+</div>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+let tab = 'IN', photoTs = 0, warned = '', clrArm = false, worker = null, list = [];
+try{ list = JSON.parse(localStorage.getItem('vreg') || '[]'); }catch(e){}
+const persist = () => { try{ localStorage.setItem('vreg', JSON.stringify(list)); }catch(e){} };
+const norm = s => String(s||'').toUpperCase().replace(/[^A-Z0-9]/g,'');
+const p2 = n => String(n).padStart(2,'0');
+const dstr = t => { const d = new Date(t); return p2(d.getDate())+'/'+p2(d.getMonth()+1)+'/'+d.getFullYear(); };
+const tstr = t => { const d = new Date(t); let h = d.getHours(), a = h>=12?'PM':'AM'; h = h%12||12; return h+':'+p2(d.getMinutes())+' '+a; };
+const say = (m, bad) => { $('st').textContent = m; $('st').className = bad ? 'bad' : ''; };
+
+// ---- plate finding: LL + 1-2 digits + 1-3 letters + 4 digits, with look-alike fixes by position
+const ST = 'AN AP AR AS BR CH CG DD DL DN GA GJ HP HR JH JK KA KL LA LD MH ML MN MP MZ NL OD PB PY RJ SK TN TR TS UK UP WB'.split(' ');
+const L2D = {O:'0',Q:'0',D:'0',I:'1',L:'1',Z:'2',S:'5',B:'8',G:'6',T:'7'};
+const D2L = {0:'O',1:'I',2:'Z',5:'S',8:'B',6:'G',4:'A',7:'T'};
+function findPlates(s, strict){
+  const out = [];
+  for(let st=0; st<s.length; st++) for(const d of [1,2]) for(const k of [1,2,3]){
+    const n = 2+d+k+4; if(st+n > s.length) continue;
+    let t = '', fix = 0, ok = true;
+    for(let i=0; i<n; i++){
+      const c = s[st+i], isL = i<2 || (i>=2+d && i<2+d+k), letter = /[A-Z]/.test(c);
+      if(isL){ if(letter) t += c; else if(D2L[c]){ t += D2L[c]; fix++; } else { ok = false; break; } }
+      else { if(!letter) t += c; else if(L2D[c]){ t += L2D[c]; fix++; } else { ok = false; break; } }
+    }
+    if(ok && (!strict || ST.includes(t.slice(0,2)))) out.push({p:t, fix, sc:fix*3 + (10-n)});
+  }
+  return out;
+}
+// Finds likely number-plate regions: dense vertical-edge areas with a plate-like shape.
+function locate(g, w, h){
+  const n = w*h, E = new Uint8Array(n); let sum = 0, sq = 0;
+  for(let y=0;y<h;y++) for(let x=1;x<w-1;x++){ const i=y*w+x, v=Math.abs(g[i+1]-g[i-1]); E[i]=v>255?255:v; sum+=v; sq+=v*v; }
+  const mean = sum/n, sd = Math.sqrt(Math.max(0, sq/n-mean*mean)), th = mean + 0.9*sd;
+  const W = w+1, I = new Int32Array(W*(h+1)), G = new Int32Array(W*(h+1)); let gs = 0;
+  for(let y=0;y<h;y++){ let r=0, q=0; for(let x=0;x<w;x++){ r += E[y*w+x]>th?1:0; q += g[y*w+x]; gs += g[y*w+x]; I[(y+1)*W+x+1] = I[y*W+x+1] + r; G[(y+1)*W+x+1] = G[y*W+x+1] + q; } }
+  const gm = gs/n;
+  const kw = Math.max(10, Math.round(w*0.09)), kh = Math.max(6, Math.round(h*0.05));
+  const s = Math.max(2, Math.round(w/160)), gw = Math.floor(w/s), gh = Math.floor(h/s);
+  const D = new Float32Array(gw*gh); let mx = 0;
+  for(let gy=0; gy<gh; gy++) for(let gx=0; gx<gw; gx++){
+    const cx=gx*s, cy=gy*s, x0=Math.max(0,cx-kw), x1=Math.min(w,cx+kw), y0=Math.max(0,cy-kh), y1=Math.min(h,cy+kh);
+    const ar0 = (x1-x0)*(y1-y0), m = (G[y1*W+x1]-G[y0*W+x1]-G[y1*W+x0]+G[y0*W+x0])/ar0;
+    const a = (I[y1*W+x1]-I[y0*W+x1]-I[y1*W+x0]+I[y0*W+x0])/ar0 * Math.max(0.02, (m-gm)/(255-gm+1));
+    D[gy*gw+gx]=a; if(a>mx) mx=a;
+  }
+  if(mx<=0) return [];
+  const T = mx*0.55, seen = new Uint8Array(gw*gh), boxes = [];
+  for(let st=0; st<gw*gh; st++){
+    if(seen[st] || D[st]<T) continue;
+    const q=[st]; seen[st]=1; let minx=gw,maxx=0,miny=gh,maxy=0,sc=0,cnt=0;
+    while(q.length){ const c=q.pop(), cx=c%gw, cy=(c/gw)|0; sc+=D[c]; cnt++;
+      if(cx<minx)minx=cx; if(cx>maxx)maxx=cx; if(cy<miny)miny=cy; if(cy>maxy)maxy=cy;
+      for(const nb of [c-1,c+1,c-gw,c+gw]){ if(nb<0||nb>=gw*gh||seen[nb]||D[nb]<T) continue; if((nb===c-1&&cx===0)||(nb===c+1&&cx===gw-1)) continue; seen[nb]=1; q.push(nb); } }
+    if(cnt<4) continue;
+    let bx=minx*s, bw=(maxx-minx+1)*s, by=miny*s, bh=(maxy-miny+1)*s;
+    // grow: the density map is blurred, so give the box back its window margin, then pad
+    const ar = bw/bh;
+    const px = bw*0.22, py = bh*0.4;
+    bx = Math.max(0, bx-px); by = Math.max(0, by-py); bw = Math.min(w-bx, bw+2*px); bh = Math.min(h-by, bh+2*py);
+    boxes.push({x:bx,y:by,w:bw,h:bh,sc:sc*(ar>=1.3&&ar<=8?1:0.3)});
+  }
+  return boxes.sort((a,b)=>b.sc-a.sc).slice(0,3);
+}
+
+
+function loadImg(file){ return new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('Could not open the photo')); i.src = URL.createObjectURL(file); }); }
+// draw a region at width tw, grey + contrast stretch (2%..98%)
+function grayCanvas(img, sx, sy, sw, sh, tw){
+  const th = Math.max(1, Math.round(tw*sh/sw)), c = document.createElement('canvas'); c.width = tw; c.height = th;
+  const x = c.getContext('2d'); x.imageSmoothingQuality = 'high'; x.drawImage(img, sx, sy, sw, sh, 0, 0, tw, th);
+  const d = x.getImageData(0,0,tw,th), p = d.data, hist = new Uint32Array(256), N = tw*th;
+  for(let i=0;i<p.length;i+=4){ const g = .299*p[i]+.587*p[i+1]+.114*p[i+2]; p[i]=p[i+1]=p[i+2]=g; hist[p[i]]++; }
+  let lo = 0, hi = 255, cum = 0; while(lo<254 && cum+hist[lo] < N*0.02){ cum += hist[lo]; lo++; }
+  cum = 0; while(hi>lo+1 && cum+hist[hi] < N*0.02){ cum += hist[hi]; hi--; }
+  const k = 255/Math.max(1, hi-lo);
+  for(let i=0;i<p.length;i+=4){ p[i]=p[i+1]=p[i+2]=(p[i]-lo)*k; }
+  x.putImageData(d,0,0); return c;
+}
+const toBlob = c => new Promise(r => c.toBlob(r));
+const tmo = (p, ms) => Promise.race([p, new Promise((_, r) => setTimeout(() => r(new Error('took too long')), ms))]);
+async function getWorker(){
+  if(typeof Tesseract === 'undefined') throw new Error('reader did not load, check internet');
+  if(!worker) worker = await tmo(Tesseract.createWorker('eng', 1, {langPath:'https://cdn.jsdelivr.net/npm/@tesseract.js-data/eng/4.0.0_best_int'}), 60000);
+  return worker;
+}
+async function readPlate(file){
+  const w = await getWorker(), img = await loadImg(file), iw = img.naturalWidth, ih = img.naturalHeight;
+  const lc = grayCanvas(img, 0, 0, iw, ih, Math.min(640, iw)), ld = lc.getContext('2d').getImageData(0,0,lc.width,lc.height).data;
+  const g = new Uint8Array(lc.width*lc.height); for(let i=0;i<g.length;i++) g[i] = ld[i*4];
+  const f = iw/lc.width, boxes = locate(g, lc.width, lc.height).filter(b => b.sc > 0.5).slice(0,2);
+  const jobs = [];
+  boxes.forEach(b => ['7','6'].forEach(psm => jobs.push({psm, wt:2, mk:() => grayCanvas(img, b.x*f, b.y*f, Math.min(b.w*f, iw-b.x*f), Math.min(b.h*f, ih-b.y*f), 900)})));
+  ['6','11'].forEach(psm => jobs.push({psm, wt:1, mk:() => grayCanvas(img, 0, 0, iw, ih, iw < 1000 ? 1000 : Math.min(1400, iw))}));
+  const votes = {}, best = () => Object.values(votes).sort((a,b) => (b.n-a.n) || (a.sc-b.sc));
+  for(let j=0; j<jobs.length; j++){
+    say('Reading number plate... (' + (j+1) + ' of ' + jobs.length + ')');
+    const jb = jobs[j];
+    await w.setParameters({tessedit_char_whitelist:'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789', tessedit_pageseg_mode:jb.psm});
+    const r = await tmo(w.recognize(await toBlob(jb.mk())), 60000), s = norm(r.data.text);
+    let fp = findPlates(s, true); if(!fp.length) fp = findPlates(s, false);
+    fp.forEach(o => { const v = votes[o.p] = votes[o.p] || {p:o.p, sc:o.sc, fix:o.fix, n:0}; v.n += jb.wt; v.sc = Math.min(v.sc, o.sc); });
+    const t = best()[0]; if(t && t.n >= 4 && t.fix === 0) break;   // two crop reads agree: done
+  }
+  URL.revokeObjectURL(img.src);
+  return best().slice(0,3).map(v => v.p);
+}
+say('Loading photo reader...');
+getWorker().then(() => say('Take a photo, or type the number in the box above.'))
+  .catch(err => say('Photo reader not loaded (' + err.message + '). You can still type the number in the box above.', true));
+
+$('ph').addEventListener('change', async e => {
+  const f = e.target.files[0]; if(!f) return;
+  photoTs = Date.now(); $('chips').innerHTML = ''; $('reg').value = '';
+  $('pv').src = URL.createObjectURL(f); $('pv').style.display = 'block';
+  window.scrollTo({top:0, behavior:'smooth'});
+  say('Reading number plate... please wait.');
+  try{
+    const c = await readPlate(f);
+    if(!c.length){ say('Could not read the number. Type it in the box above, or take the photo again closer and straight.', true); $('reg').focus(); return; }
+    $('reg').value = c[0]; warned = '';
+    const pl = document.querySelector('.plate'); pl.classList.add('hl'); setTimeout(() => pl.classList.remove('hl'), 2500);
+    say('Check the number above with the photo. Tap the box to edit it, then tap Save entry.');
+    c.slice(1).forEach(p => { const b = document.createElement('button'); b.textContent = p; b.onclick = () => { $('reg').value = p; }; $('chips').appendChild(b); });
+  }catch(err){ say('Could not read the photo (' + err.message + '). Type the number in the box above.', true); $('reg').focus(); }
+  e.target.value = '';
+});
+
+function setTab(t){ tab = t; $('tIn').className = t==='IN'?'on':''; $('tOut').className = t==='OUT'?'on':''; }
+$('tIn').onclick = () => setTab('IN'); $('tOut').onclick = () => setTab('OUT');
+
+$('save').onclick = () => {
+  const r = norm($('reg').value);
+  if(r.length < 6){ say('Enter the full registration number first.', true); return; }
+  const okFmt = /^[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}$/.test(r) || /^\d{2}BH\d{4}[A-Z]{1,2}$/.test(r);
+  if(!okFmt && warned !== r){ warned = r; say('This number looks unusual (' + r + '). Check it, then tap Save entry again to keep it.', true); return; }
+  list.unshift({reg:r, type:tab, ts: photoTs || Date.now()}); persist();
+  $('reg').value = ''; $('pv').style.display = 'none'; $('chips').innerHTML = ''; photoTs = 0; warned = '';
+  say('Saved ' + r + '.'); render();
+};
+
+function render(){
+  $('cnt').textContent = list.length;
+  $('list').innerHTML = '';
+  if(!list.length){ $('list').innerHTML = '<div class="empty">No entries yet.</div>'; return; }
+  list.forEach((e,i) => {
+    const row = document.createElement('div'); row.className = 'it';
+    const b = document.createElement('b'); b.textContent = e.reg;
+    const sm = document.createElement('small'); sm.textContent = dstr(e.ts) + '  ' + tstr(e.ts); b.appendChild(sm);
+    const tg = document.createElement('span'); tg.className = 'tag' + (e.type==='OUT'?' o':''); tg.textContent = e.type==='OUT'?'OUT':'IN';
+    const x = document.createElement('button'); x.textContent = '\u2715'; x.setAttribute('aria-label','Delete ' + e.reg);
+    x.onclick = () => { list.splice(i,1); persist(); render(); };
+    row.append(b, tg, x); $('list').appendChild(row);
+  });
+}
+
+$('share').onclick = async () => {
+  if(!list.length){ say('No entries to share yet.', true); return; }
+  const rows = [['Vehicle Number','Date','Time','In/Out']].concat(list.slice().reverse().map(e => [e.reg, dstr(e.ts), tstr(e.ts), e.type]));
+  const name = 'Vehicle_Entries_' + dstr(Date.now()).replace(/\//g,'-');
+  let blob, fname;
+  if(window.XLSX){
+    const ws = XLSX.utils.aoa_to_sheet(rows); ws['!cols'] = [{wch:16},{wch:12},{wch:10},{wch:8}];
+    const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, 'Entries');
+    blob = new Blob([XLSX.write(wb, {bookType:'xlsx', type:'array'})], {type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}); fname = name + '.xlsx';
+  }else{
+    blob = new Blob([rows.map(r => r.join(',')).join('\n')], {type:'text/csv'}); fname = name + '.csv';
+  }
+  const file = new File([blob], fname, {type: blob.type});
+  try{
+    if(navigator.canShare && navigator.canShare({files:[file]})){ await navigator.share({files:[file], title: fname}); say('Shared.'); return; }
+  }catch(err){ if(err && err.name === 'AbortError') return; }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = fname; document.body.appendChild(a); a.click(); a.remove();
+  say('File saved: ' + fname + '. Open your Downloads and send it on WhatsApp.');
+};
+
+$('clr').onclick = () => {
+  if(!list.length) return;
+  if(!clrArm){ clrArm = true; $('clr').textContent = 'Tap again to delete all entries'; setTimeout(() => { clrArm = false; $('clr').textContent = 'Clear all entries'; }, 4000); return; }
+  list = []; persist(); render(); clrArm = false; $('clr').textContent = 'Clear all entries';
+};
+render();
+</script>
+</body>
+</html>
