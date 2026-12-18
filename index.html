@@ -39,6 +39,15 @@ button:focus-visible,input:focus-visible,label:focus-within{outline:3px solid #3
 .tag.o{background:#fde8e6;color:#b3261e}
 .it button{border:0;background:none;font-size:20px;color:#b3261e;padding:6px 10px}
 .empty{color:var(--mute);padding:10px 0}
+.undo{display:flex;align-items:center;gap:8px;justify-content:space-between;margin-top:10px;padding:10px 12px;background:#e7f6ec;border:1px solid #7ddba0;border-radius:8px;font-weight:600}
+.undo[hidden]{display:none}
+.undo button{padding:8px 14px;border-radius:6px;border:2px solid #b3261e;background:#fff;color:#b3261e;font-weight:700}
+.inside{margin:10px 0 4px;padding:8px 10px;background:#f4f7f5;border-radius:8px}
+.inside summary,details>summary{cursor:pointer;font-weight:700}
+.inrow{display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid var(--line);font-size:14px}
+.inrow b{font:700 15px Consolas,monospace}
+.auto{display:flex;align-items:center;gap:8px;margin-top:10px;font-size:14px;color:var(--mute)}
+.auto input{width:20px;height:20px}
 </style>
 </head>
 <body>
@@ -50,18 +59,23 @@ button:focus-visible,input:focus-visible,label:focus-within{outline:3px solid #3
   <div class="plate"><span>IND</span><input id="reg" placeholder="MH12AB1234" autocapitalize="characters" autocomplete="off" spellcheck="false" aria-label="Registration number"></div>
   <p class="cap">Vehicle number: tap the box to type or edit</p>
   <p id="st">Take a photo, or type the number in the box above.</p>
+  <div class="undo" id="undo" hidden><span id="undoTx"></span><button id="undoBtn">Undo</button></div>
   <div class="chips" id="chips"></div>
   <label class="photo">Take photo of number plate<input id="ph" type="file" accept="image/*" capture="environment"></label>
+  <label class="auto"><input type="checkbox" id="auto" checked> Save automatically after photo</label>
   <img id="pv" alt="Photo of number plate">
   <button class="big" id="save">Save entry</button>
 </div>
 
 <div class="card">
   <div class="hd"><span>Saved entries: <span id="cnt">0</span></span></div>
+  <details class="inside" open><summary>Cars inside now: <b id="inCnt">0</b></summary><div id="inList"></div></details>
   <div id="list"></div>
   <button class="big" id="share">Share Excel (WhatsApp or other)</button>
   <button class="big alt" id="clr">Clear all entries</button>
 </div>
+
+
 </main>
 
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
@@ -70,6 +84,8 @@ button:focus-visible,input:focus-visible,label:focus-within{outline:3px solid #3
 const $ = id => document.getElementById(id);
 let tab = 'IN', photoTs = 0, warned = '', clrArm = false, worker = null, list = [];
 try{ list = JSON.parse(localStorage.getItem('vreg') || '[]'); }catch(e){}
+let known = new Set();
+try{ known = new Set(JSON.parse(localStorage.getItem('vknown') || '[]')); }catch(e){}
 const persist = () => { try{ localStorage.setItem('vreg', JSON.stringify(list)); }catch(e){} };
 const norm = s => String(s||'').toUpperCase().replace(/[^A-Z0-9]/g,'');
 const p2 = n => String(n).padStart(2,'0');
@@ -91,7 +107,7 @@ function findPlates(s, strict){
       if(isL){ if(letter) t += c; else if(D2L[c]){ t += D2L[c]; fix++; } else { ok = false; break; } }
       else { if(!letter) t += c; else if(L2D[c]){ t += L2D[c]; fix++; } else { ok = false; break; } }
     }
-    if(ok && (!strict || ST.includes(t.slice(0,2)))) out.push({p:t, fix, sc:fix*3 + (10-n)});
+    if(ok && (!strict || ST.includes(t.slice(0,2)))) out.push({p:t, fix, sc:fix*3 + (10-n) + ((d===1 && t.slice(0,2)!=='DL') ? 2 : 0)});
   }
   return out;
 }
@@ -152,14 +168,58 @@ async function getWorker(){
   if(!worker) worker = await tmo(Tesseract.createWorker('eng', 1, {langPath:'https://cdn.jsdelivr.net/npm/@tesseract.js-data/eng/4.0.0_best_int'}), 60000);
   return worker;
 }
+function otsuTh(p){
+  const h = new Uint32Array(256); for(let i=0;i<p.length;i+=4) h[p[i]]++;
+  const N = p.length/4; let sm = 0; for(let t=0;t<256;t++) sm += t*h[t];
+  let wb = 0, sb = 0, best = 0, th = 128;
+  for(let t=0;t<256;t++){ wb += h[t]; if(!wb) continue; const wf = N-wb; if(!wf) break; sb += t*h[t]; const mb = sb/wb, mf = (sm-sb)/wf, v = wb*wf*(mb-mf)*(mb-mf); if(v>best){ best = v; th = t; } }
+  return th;
+}
+// rotate a grey canvas by angle (degrees), add white border, optionally sharpen or black/white
+function variant(c, mode, angle){
+  const rad = angle*Math.PI/180, cs = Math.abs(Math.cos(rad)), sn = Math.abs(Math.sin(rad));
+  const w = Math.round(c.width*cs + c.height*sn) + 40, h = Math.round(c.width*sn + c.height*cs) + 40;
+  const o = document.createElement('canvas'); o.width = w; o.height = h;
+  const cx = o.getContext('2d', {willReadFrequently:true}); cx.fillStyle = '#fff'; cx.fillRect(0,0,w,h);
+  cx.translate(w/2, h/2); cx.rotate(rad); cx.drawImage(c, -c.width/2, -c.height/2);
+  if(mode === 'otsu' || mode === 'sharp'){
+    const d = cx.getImageData(0,0,w,h), p = d.data;
+    if(mode === 'otsu'){ const th = otsuTh(p); for(let i=0;i<p.length;i+=4){ p[i]=p[i+1]=p[i+2] = p[i]>th ? 255 : 0; } }
+    else{
+      const src = new Uint8ClampedArray(p);
+      for(let y=1;y<h-1;y++) for(let x=1;x<w-1;x++){
+        let sum = 0; for(let dy=-1;dy<=1;dy++) for(let dx=-1;dx<=1;dx++) sum += src[((y+dy)*w + x+dx)*4];
+        const i = (y*w+x)*4, v = src[i] + 1.5*(src[i] - sum/9); p[i]=p[i+1]=p[i+2]=v;
+      }
+    }
+    cx.putImageData(d,0,0);
+  }
+  return o;
+}
+// per-position majority over reads of the same length, accepted only if it is still a valid plate
+function consensus(votes){
+  const grp = {}; Object.values(votes).forEach(v => (grp[v.p.length] = grp[v.p.length] || []).push(v));
+  let best = null;
+  for(const len in grp){
+    const arr = grp[len]; if(arr.length < 2) continue;
+    const total = arr.reduce((a,v) => a+v.n, 0); let out = '';
+    for(let i=0;i<len;i++){ const t = {}; arr.forEach(v => t[v.p[i]] = (t[v.p[i]]||0) + v.n); out += Object.keys(t).sort((a,b) => t[b]-t[a])[0]; }
+    if(findPlates(out, true).some(o => o.p === out && o.fix === 0) && (!best || total > best.total)) best = {p:out, total};
+  }
+  return best && best.p;
+}
 async function readPlate(file){
   const w = await getWorker(), img = await loadImg(file), iw = img.naturalWidth, ih = img.naturalHeight;
   const lc = grayCanvas(img, 0, 0, iw, ih, Math.min(640, iw)), ld = lc.getContext('2d').getImageData(0,0,lc.width,lc.height).data;
   const g = new Uint8Array(lc.width*lc.height); for(let i=0;i<g.length;i++) g[i] = ld[i*4];
   const f = iw/lc.width, boxes = locate(g, lc.width, lc.height).filter(b => b.sc > 0.5).slice(0,2);
-  const jobs = [];
-  boxes.forEach(b => ['7','6'].forEach(psm => jobs.push({psm, wt:2, mk:() => grayCanvas(img, b.x*f, b.y*f, Math.min(b.w*f, iw-b.x*f), Math.min(b.h*f, ih-b.y*f), 900)})));
-  ['6','11'].forEach(psm => jobs.push({psm, wt:1, mk:() => grayCanvas(img, 0, 0, iw, ih, iw < 1000 ? 1000 : Math.min(1400, iw))}));
+  const base = grayCanvas(img, 0, 0, iw, ih, Math.max(1000, Math.min(1200, iw)));
+  const full = (mode, ang, psm, wt) => ({psm, wt, mk: () => variant(base, mode, ang)});
+  const crop = (b, psm) => ({psm, wt:2, mk: () => variant(grayCanvas(img, b.x*f, b.y*f, Math.min(b.w*f, iw-b.x*f), Math.min(b.h*f, ih-b.y*f), 900), 'gray', 0)});
+  const jobs = [full('gray',0,'6',1), full('gray',0,'11',1)];
+  boxes.forEach(b => { jobs.push(crop(b,'7')); jobs.push(crop(b,'6')); });
+  jobs.push(full('sharp',0,'6',1), full('gray',6,'11',1), full('gray',-6,'11',1), full('otsu',0,'6',1),
+            full('gray',12,'11',1), full('gray',-12,'11',1), full('sharp',6,'6',1), full('sharp',-6,'6',1), full('otsu',-6,'11',1), full('otsu',6,'11',1));
   const votes = {}, best = () => Object.values(votes).sort((a,b) => (b.n-a.n) || (a.sc-b.sc));
   for(let j=0; j<jobs.length; j++){
     say('Reading number plate... (' + (j+1) + ' of ' + jobs.length + ')');
@@ -168,28 +228,149 @@ async function readPlate(file){
     const r = await tmo(w.recognize(await toBlob(jb.mk())), 60000), s = norm(r.data.text);
     let fp = findPlates(s, true); if(!fp.length) fp = findPlates(s, false);
     fp.forEach(o => { const v = votes[o.p] = votes[o.p] || {p:o.p, sc:o.sc, fix:o.fix, n:0}; v.n += jb.wt; v.sc = Math.min(v.sc, o.sc); });
-    const t = best()[0]; if(t && t.n >= 4 && t.fix === 0) break;   // two crop reads agree: done
+    const b = best(), t = b[0], t2 = b[1];
+    if(t && t.n >= 3 && t.fix === 0 && (!t2 || t.n >= 2*t2.n)) break;   // clear winner: stop early
   }
   URL.revokeObjectURL(img.src);
-  return best().slice(0,3).map(v => v.p);
+  const out = [], add = p => { if(p && !out.includes(p)) out.push(p); };
+  add(consensus(votes)); best().forEach(v => add(v.p));
+  return out.slice(0,3);
 }
+
+
+// ---- tracker matching, auto-save, cars inside
+const PLATE_RE = /^[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}$/, BH_RE = /^\d{2}BH\d{4}[A-Z]{1,2}$/;
+const isValid = p => (PLATE_RE.test(p) && (ST.includes(p.slice(0,2)) || known.has(p))) || BH_RE.test(p);
+function near(a, b){   // true if the two numbers differ by at most one character
+  if(a === b) return true; const la = a.length, lb = b.length; if(Math.abs(la-lb) > 1) return false;
+  let i = 0, j = 0, d = 0;
+  while(i < la && j < lb){
+    if(a[i] === b[j]){ i++; j++; continue; }
+    if(++d > 1) return false;
+    if(la === lb){ i++; j++; } else if(la > lb) i++; else j++;
+  }
+  return d + (la-i) + (lb-j) <= 1;
+}
+function snap(c){      // put numbers that exist in the tracker first
+  if(!known.size) return c;
+  const out = [], add = p => { if(p && !out.includes(p)) out.push(p); };
+  c.forEach(p => { if(known.has(p)) add(p); });
+  c.forEach(p => { for(const k of known) if(near(p, k)) add(k); });
+  c.forEach(add);
+  return out.slice(0, 4);
+}
+const trkFlag = r => known.size ? (known.has(r) ? 1 : 0) : -1;
+const trkTxt = e => e.trk === 1 ? 'Yes' : e.trk === 0 ? 'No' : '';
+const waitTxt = ts => { const m = Math.max(0, Math.round((Date.now()-ts)/60000)); return m < 60 ? m + ' min' : Math.floor(m/60) + ' h ' + p2(m%60) + ' m'; };
+function insideNow(){
+  const last = {}; list.slice().reverse().forEach(e => { last[e.reg] = e; });
+  return Object.values(last).filter(e => e.type === 'IN').sort((a,b) => a.ts - b.ts);
+}
+function addEntry(r){
+  const now = Date.now();
+  if(list.some(e => e.reg === r && e.type === tab && now - e.ts < 180000)){ say(r + ' was already saved a moment ago.', true); return null; }
+  const hadIn = list.some(e => e.reg === r), e = {reg:r, type:tab, ts: photoTs || now, trk: trkFlag(r)};
+  list.unshift(e); persist(); render();
+  e.warn = (tab === 'OUT' && !hadIn) ? 'No IN entry found for this car.' : '';
+  return e;
+}
+function chip(p){ const b = document.createElement('button'); b.textContent = p; b.onclick = () => { $('reg').value = p; }; $('chips').appendChild(b); }
+let lastAuto = null, undoT = null;
+function showUndo(e, alts){
+  lastAuto = {e, alts};
+  $('undoTx').textContent = 'Saved ' + e.type + ': ' + e.reg + (e.trk === 1 ? ' (in tracker)' : e.trk === 0 ? ' (not in tracker list)' : '');
+  $('undo').hidden = false; clearTimeout(undoT);
+  undoT = setTimeout(() => { $('undo').hidden = true; lastAuto = null; }, 10000);
+  say(e.warn || 'Saved. Wrong number? Tap Undo. Otherwise take the next photo.', !!e.warn);
+}
+$('undoBtn').onclick = () => {
+  if(!lastAuto) return; const {e, alts} = lastAuto, i = list.indexOf(e);
+  if(i >= 0){ list.splice(i,1); persist(); render(); }
+  $('reg').value = e.reg; $('chips').innerHTML = ''; alts.forEach(p => { if(p !== e.reg) chip(p); });
+  $('undo').hidden = true; lastAuto = null; say('Entry removed. Fix the number above, then tap Save entry.'); $('reg').focus();
+};
+try{ $('auto').checked = localStorage.getItem('vauto') !== '0'; }catch(e){}
+$('auto').onchange = () => { try{ localStorage.setItem('vauto', $('auto').checked ? '1' : '0'); }catch(e){} };
+
+
+// ---- online reader: an AI vision model reads the plate.
+// Paste your Anthropic key in AI_KEY below.
+// (Or use a Cloudflare Worker: fill READER_URL and APP_TOKEN.)
+const READER_URL = '', APP_TOKEN = '';
+const AI_MODEL = 'claude-haiku-5-5';   // for higher accuracy use 'claude-sonnet-5-5' (costs more)
+const AI_KEY = '';   // paste your Anthropic key between the quotes
+const getKey = () => AI_KEY;
+const PLATE_PROMPT = `This photo was taken by a security guard at a car service workshop in India.
+Find the vehicle's registration number plate (the actual plate on the car).
+Ignore the dealer name, phone numbers, stickers, the blue "IND" strip and any small hologram text.
+Read every character exactly. Indian format: 2 letters (state), 1-2 digits, 1-3 letters, then 4 digits
+(example DL3CCY7386, HP64C0640). BH series looks like 22BH1234AB. The digit 0 and letter O, the digit 8 and
+letter B, the digit 5 and letter S are different: use the position in the format to decide.
+Reply with ONLY this JSON, nothing else:
+{"plates":["BEST_READING","SECOND_BEST_ONLY_IF_UNSURE"],"readable":true}
+Use uppercase letters and digits only, no spaces or dashes. If no plate is visible use {"plates":[],"readable":false}.`;
+async function readServer(file){
+  const img = await loadImg(file), sc = Math.min(1, 1600/Math.max(img.naturalWidth, img.naturalHeight));
+  const c = document.createElement('canvas'); c.width = Math.round(img.naturalWidth*sc); c.height = Math.round(img.naturalHeight*sc);
+  c.getContext('2d').drawImage(img, 0, 0, c.width, c.height); URL.revokeObjectURL(img.src);
+  const b64 = c.toDataURL('image/jpeg', 0.9).split(',')[1];
+  const ac = new AbortController(), t = setTimeout(() => ac.abort(), 30000);
+  try{
+    let plates;
+    if(READER_URL){
+      const r = await fetch(READER_URL, {method:'POST', signal:ac.signal,
+        headers:{'content-type':'application/json', 'x-app-token':APP_TOKEN}, body: JSON.stringify({image:b64})});
+      if(!r.ok) throw new Error('reader ' + r.status);
+      plates = (await r.json()).plates || [];
+    }else{
+      const r = await fetch('https://api.anthropic.com/v1/messages', {method:'POST', signal:ac.signal,
+        headers:{'content-type':'application/json', 'x-api-key':getKey(), 'anthropic-version':'2023-06-01',
+                 'anthropic-dangerous-direct-browser-access':'true'},
+        body: JSON.stringify({model:AI_MODEL, max_tokens:150, messages:[{role:'user', content:[
+          {type:'image', source:{type:'base64', media_type:'image/jpeg', data:b64}},
+          {type:'text', text:PLATE_PROMPT}]}]})});
+      if(!r.ok) throw new Error(r.status === 401 ? 'key not accepted' : 'reader ' + r.status);
+      const d = await r.json();
+      const tx = (d.content || []).map(x => x.text || '').join('').replace(/```json|```/g, '').trim();
+      try{ plates = JSON.parse(tx).plates || []; }catch(e){ plates = []; }
+    }
+    return plates.map(norm).filter(p => p.length >= 8 && p.length <= 11).slice(0,3);
+  } finally { clearTimeout(t); }
+}
+
+
+async function readAny(file){
+  if(READER_URL || getKey()){
+    try{
+      say('Reading number plate...');
+      const p = await readServer(file); if(p.length) return p;
+    }catch(e){ say('Online reader not available (' + (e && e.message || 'error') + '), using offline reader...'); }
+  }
+  return readPlate(file);
+}
+
 say('Loading photo reader...');
 getWorker().then(() => say('Take a photo, or type the number in the box above.'))
   .catch(err => say('Photo reader not loaded (' + err.message + '). You can still type the number in the box above.', true));
 
 $('ph').addEventListener('change', async e => {
-  const f = e.target.files[0]; if(!f) return;
-  photoTs = Date.now(); $('chips').innerHTML = ''; $('reg').value = '';
+  const f = e.target.files[0]; if(!f) return; e.target.value = '';
+  photoTs = Date.now(); $('chips').innerHTML = ''; $('reg').value = ''; $('undo').hidden = true; lastAuto = null;
   $('pv').src = URL.createObjectURL(f); $('pv').style.display = 'block';
   window.scrollTo({top:0, behavior:'smooth'});
   say('Reading number plate... please wait.');
   try{
-    const c = await readPlate(f);
+    const c = await readAny(f);
     if(!c.length){ say('Could not read the number. Type it in the box above, or take the photo again closer and straight.', true); $('reg').focus(); return; }
-    $('reg').value = c[0]; warned = '';
+    const cs = snap(c); $('reg').value = cs[0]; warned = '';
     const pl = document.querySelector('.plate'); pl.classList.add('hl'); setTimeout(() => pl.classList.remove('hl'), 2500);
-    say('Check the number above with the photo. Tap the box to edit it, then tap Save entry.');
-    c.slice(1).forEach(p => { const b = document.createElement('button'); b.textContent = p; b.onclick = () => { $('reg').value = p; }; $('chips').appendChild(b); });
+    if($('auto').checked && isValid(cs[0]) && c.includes(cs[0])){          // clear, valid number: save it
+      const en = addEntry(cs[0]);
+      if(en){ $('reg').value = ''; photoTs = 0; showUndo(en, cs); return; }
+    }
+    say(known.size && known.has(cs[0]) && !c.includes(cs[0]) ? 'Matched to your tracker. Check with the photo, then tap Save entry.'
+        : 'Check the number above with the photo. Tap the box to edit it, then tap Save entry.');
+    cs.slice(1).forEach(chip);
   }catch(err){ say('Could not read the photo (' + err.message + '). Type the number in the box above.', true); $('reg').focus(); }
   e.target.value = '';
 });
@@ -202,12 +383,19 @@ $('save').onclick = () => {
   if(r.length < 6){ say('Enter the full registration number first.', true); return; }
   const okFmt = /^[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}$/.test(r) || /^\d{2}BH\d{4}[A-Z]{1,2}$/.test(r);
   if(!okFmt && warned !== r){ warned = r; say('This number looks unusual (' + r + '). Check it, then tap Save entry again to keep it.', true); return; }
-  list.unshift({reg:r, type:tab, ts: photoTs || Date.now()}); persist();
+  const en = addEntry(r); if(!en) return;
   $('reg').value = ''; $('pv').style.display = 'none'; $('chips').innerHTML = ''; photoTs = 0; warned = '';
-  say('Saved ' + r + '.'); render();
+  say(en.warn ? 'Saved ' + r + '. ' + en.warn : 'Saved ' + r + '.', !!en.warn);
 };
 
 function render(){
+  const ins = insideNow();
+  $('inCnt').textContent = ins.length;
+  $('inList').innerHTML = ins.length ? '' : '<div class="empty">No cars inside.</div>';
+  ins.forEach(e => { const r = document.createElement('div'); r.className = 'inrow';
+    const bb = document.createElement('b'); bb.textContent = e.reg;
+    const t = document.createElement('span'); t.textContent = 'since ' + tstr(e.ts) + ' (' + waitTxt(e.ts) + ')' + (e.trk === 0 ? ' *' : '');
+    r.append(bb, t); $('inList').appendChild(r); });
   $('cnt').textContent = list.length;
   $('list').innerHTML = '';
   if(!list.length){ $('list').innerHTML = '<div class="empty">No entries yet.</div>'; return; }
@@ -224,12 +412,14 @@ function render(){
 
 $('share').onclick = async () => {
   if(!list.length){ say('No entries to share yet.', true); return; }
-  const rows = [['Vehicle Number','Date','Time','In/Out']].concat(list.slice().reverse().map(e => [e.reg, dstr(e.ts), tstr(e.ts), e.type]));
+  const rows = [['Sr','Vehicle Number','Date','Time','In/Out']].concat(list.slice().reverse().map((e,i) => [i+1, e.reg, dstr(e.ts), tstr(e.ts), e.type]));
+  const insRows = [['Sr','Vehicle Number','In Date','In Time','Waiting']].concat(insideNow().map((e,i) => [i+1, e.reg, dstr(e.ts), tstr(e.ts), waitTxt(e.ts)]));
   const name = 'Vehicle_Entries_' + dstr(Date.now()).replace(/\//g,'-');
   let blob, fname;
   if(window.XLSX){
-    const ws = XLSX.utils.aoa_to_sheet(rows); ws['!cols'] = [{wch:16},{wch:12},{wch:10},{wch:8}];
-    const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, 'Entries');
+    const ws = XLSX.utils.aoa_to_sheet(rows); ws['!cols'] = [{wch:5},{wch:16},{wch:12},{wch:10},{wch:8}];
+    const wi = XLSX.utils.aoa_to_sheet(insRows); wi['!cols'] = [{wch:5},{wch:16},{wch:12},{wch:10},{wch:12}];
+    const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, wi, 'Inside now'); XLSX.utils.book_append_sheet(wb, ws, 'Register');
     blob = new Blob([XLSX.write(wb, {bookType:'xlsx', type:'array'})], {type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}); fname = name + '.xlsx';
   }else{
     blob = new Blob([rows.map(r => r.join(',')).join('\n')], {type:'text/csv'}); fname = name + '.csv';
